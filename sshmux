@@ -74,11 +74,55 @@ require_fzf() {
   command -v fzf &>/dev/null || die "'fzf' is required for this command. Install fzf and ensure it is on your PATH."
 }
 
+# ---------------------------------------------------------------------------
+# Remote tmux
+#
+# tmux's default socket lives in /tmp. If it is deleted, the server keeps running
+# but is unreachable, and the next 'new-session -A' silently starts a second,
+# empty server. So sessions are created on a socket under $HOME instead.
+#
+# Sessions that already live on the default socket are still listed and attached.
+#
+# The snippets below run on the remote machine under 'sh', whatever the login shell.
+# ---------------------------------------------------------------------------
+
+# shellcheck disable=SC2016  # expanded remotely
+REMOTE_SOCKET='d="$HOME/.local/state/sshmux"; s="$d/tmux.sock"'
+
+# Single-quote a string for any remote shell
+sq() { local q="'\\''"; printf "'%s'" "${1//\'/"$q"}"; }
+
+# Wrap a snippet (plus positional args) as a remote command line
+remote_sh() {
+  local cmd; cmd="sh -c $(sq "${REMOTE_SOCKET}; $1") sshmux"; shift
+  local a; for a in "$@"; do cmd+=" $(sq "$a")"; done
+  printf '%s' "$cmd"
+}
+
+# Run a tmux listing on both sockets; one round-trip
+remote_list() {
+  local user="$1" host="$2"; shift 2
+  # shellcheck disable=SC2016
+  ssh -o ConnectTimeout=5 "$user@$host" \
+    "$(remote_sh 'tmux -S "$s" "$@" 2>/dev/null; tmux "$@" 2>/dev/null' "$@")" 2>/dev/null || true
+}
+
 # Fetch tmux session names from a remote machine (returns newline-delimited list)
 remote_sessions() {
-  local user="$1" host="$2"
-  ssh -o ConnectTimeout=5 "$user@$host" \
-    "tmux list-sessions -F '#{session_name}' 2>/dev/null" 2>/dev/null || true
+  remote_list "$1" "$2" list-sessions -F '#{session_name}' | awk '!seen[$0]++'
+}
+
+# Attach to a session, creating it on the durable socket if it exists on neither
+remote_attach() {
+  local user="$1" host="$2" session="$3"
+  # tmux stores '.' and ':' in session names as '_'
+  local stored="${session//[.:]/_}"
+  # shellcheck disable=SC2016
+  exec ssh -t "$user@$host" "$(remote_sh '
+if ! tmux -S "$s" has-session -t "=$2" 2>/dev/null && tmux has-session -t "=$2" 2>/dev/null; then
+  exec tmux attach-session -t "=$2"
+fi
+mkdir -p "$d" && chmod 700 "$d" && exec tmux -S "$s" new-session -A -s "$1"' "$session" "$stored")"
 }
 
 # fzf wrapper with a label
@@ -101,6 +145,7 @@ Usage:
   sshmux list                         Show all configured machines (table)
   sshmux hosts [machine]              Interactive host + session picker (fzf)
   sshmux sessions [machine]           Interactive session picker on a machine (fzf)
+  sshmux recover [machine]            Report all sessions + each pane's working dir
 EOF
   [[ -n "${TMUX:-}" || -n "${ZELLIJ_SESSION_NAME:-}" ]] && \
     echo "  sshmux tabs [machine]               Open one tab per tmux session (mux-aware)"
@@ -129,7 +174,7 @@ cmd_connect() {
   [[ -z "$session" ]] && session="work"
 
   echo "sshmux: connecting to $machine ($user@$host) → session '$session'"
-  exec ssh -t "$user@$host" "tmux new-session -A -s $(printf '%q' "$session")"
+  remote_attach "$user" "$host" "$session"
 }
 
 cmd_list() {
@@ -222,6 +267,46 @@ _pick_session_on() {
   cmd_connect "$machine" "$session"
 }
 
+cmd_recover() {
+  require_config
+  parse_config
+  local machine; machine="$(resolve_machine "${1:-}")"
+  require_machine "$machine"
+
+  local user; user="$(machine_user "$machine")"
+  local host; host="$(machine_host "$machine")"
+
+  echo "sshmux: recovering tmux sessions on $machine ($user@$host)"
+
+  # One round-trip: every pane across every session, tab-delimited.
+  # Real tabs (via $'...') so paths/names with spaces survive parsing.
+  local fmt
+  fmt=$'#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}'
+
+  local panes
+  panes=$(remote_list "$user" "$host" list-panes -a -F "$fmt")
+
+  if [[ -z "$panes" ]]; then
+    echo "sshmux: no tmux sessions found on $machine"
+    return 1
+  fi
+
+  local current_session=""
+  while IFS=$'\t' read -r session win_idx win_name pane_idx pane_active cmd cwd; do
+    if [[ "$session" != "$current_session" ]]; then
+      [[ -n "$current_session" ]] && echo ""
+      echo "● ${session}"
+      current_session="$session"
+    fi
+    local marker=" "; [[ "$pane_active" == "1" ]] && marker="*"
+    printf '  %s %s:%s [%s] %-10s %s\n' \
+      "$marker" "$win_idx" "$pane_idx" "$win_name" "$cmd" "$cwd"
+  done <<< "$panes"
+
+  echo ""
+  echo "  * = active pane    reconnect → sshmux connect $machine <session>"
+}
+
 cmd_tabs() {
   require_config
   parse_config
@@ -272,7 +357,7 @@ cmd_new() {
   local host; host="$(machine_host "$machine")"
 
   echo "sshmux: creating/attaching session '$session' on $machine"
-  exec ssh -t "$user@$host" "tmux new-session -A -s $(printf '%q' "$session")"
+  remote_attach "$user" "$host" "$session"
 }
 
 cmd_add() {
@@ -407,7 +492,7 @@ cmd_init() {
 # Dispatch
 # ---------------------------------------------------------------------------
 
-KNOWN_VERBS=(connect list hosts sessions tabs new add default init help)
+KNOWN_VERBS=(connect list hosts sessions recover tabs new add default init help)
 
 is_verb() {
   local v; for v in "${KNOWN_VERBS[@]}"; do [[ "$v" == "$1" ]] && return 0; done; return 1

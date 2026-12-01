@@ -55,6 +55,7 @@ sshmux connect [machine] [session]  Connect to a machine and session
 sshmux list                         Show all configured machines (table)
 sshmux hosts                        fzf: pick host → pick session → connect
 sshmux sessions [machine]           fzf: pick a tmux session on a machine
+sshmux recover [machine]            Report all sessions + each pane's working dir
 sshmux tabs [machine]               Open one tab per session (Zellij/tmux-aware)
 sshmux new <session> [machine]      Create / attach a named tmux session
 sshmux add                          Add a new machine interactively
@@ -118,6 +119,18 @@ sshmux default ubuntu22-build
 
 # List all machines
 sshmux list
+```
+
+## Where sessions live
+
+sshmux creates sessions on a tmux socket at `~/.local/state/sshmux/tmux.sock` on the remote machine. tmux's default socket is under `/tmp`, and if something cleans that up, running sessions become unreachable and the next connect starts a second, empty server.
+
+Sessions already on the default socket are still listed and attached. Once they end, recreating them with sshmux puts them on the new socket.
+
+Plain `tmux` commands on the remote machine look at the default socket, so pass the path to reach sshmux sessions:
+
+```bash
+tmux -S ~/.local/state/sshmux/tmux.sock ls
 ```
 
 ## License
